@@ -1,0 +1,19 @@
+=== GenCyberSynth Eval ===
+model: MaskedAutoflow | seed: 42
+splits: train=USTC-TFC2016_malware/train_data.npy | val=USTC-TFC2016_malware/(split of test_data.npy) | test=USTC-TFC2016_malware/(split of test_data.npy)
+synth:  artifacts/maskedautoflow/synthetic | fid_cap: 200
+
+Generative: FID=218.708 | cFID=262.844 | JS=0.142 | KL=0.500 | Div=0.013
+Downstream (R):  Acc=0.9569 | F1=0.9574 | BalAcc=0.9574 | AUPRC=0.9853 | R@1%FPR=0.9413 | ECE=0.0078 | Brier=0.0598
+Downstream (R+S):Acc=0.9571 | F1=0.9575 | BalAcc=0.9577 | AUPRC=0.9831 | R@1%FPR=0.9413 | ECE=0.0112 | Brier=0.0658
+Δ (R+S − R):     Acc=0.0002 | F1=0.0000 | BalAcc=0.0003 | AUPRC=-0.0022 | R@1%FPR=-0.0001 | ECE=0.0034 | Brier=0.0060
+Model: MaskedAutoflow   Seed: 42
+Counts → train:81000  val:4500  test:4500  synth:None
+Generative → FID(macro): None  cFID(macro): None  JS: None  KL: None  Div: None
+Utility R   → acc: 0.9582222222222222  bal_acc: 0.9586791516477011  macro_f1: 0.9585588482663889
+Utility R+S → acc: None  bal_acc: None  macro_f1: None
+Model: MaskedAutoflow   Seed: 42
+Counts → train:81000  val:4500  test:4500  synth:225
+Generative → FID(macro): 218.7076756829443  cFID(macro): 262.84428726466945  JS: 0.1422076576658929  KL: 0.5001240366127105  Div: 0.012656740844249725
+Utility R   → acc: 0.9595555555555556  bal_acc: 0.9600587349302779  macro_f1: 0.9599162779985834
+Utility R+S → acc: 0.956  bal_acc: 0.956699701743461  macro_f1: 0.9566691823667662
