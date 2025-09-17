@@ -9,16 +9,23 @@
 # - Optional dequantization noise (helps continuous likelihoods on near-binary data).
 # - Clean tf.data input pipeline (float32 in [0,1], flattened to (N, D)).
 # - Early stopping, gradient clipping, TensorBoard summaries.
+# - Unified-CLI adapter: `train(cfg: dict)` entrypoint.
 # =============================================================================
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, Any, Callable
 
 import numpy as np
 import tensorflow as tf
+
+# Preferred shared loader (if present in the monorepo)
+try:
+    from common.data import load_dataset_npy  # type: ignore
+except Exception:
+    load_dataset_npy = None  # fallback used below
 
 from maskedautoflow.models import (
     MAF,
@@ -32,7 +39,35 @@ __all__ = [
     "build_datasets",
     "build_model",
     "train_maf_model",
+    "train",
 ]
+
+
+# ---------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------
+def _cfg_get(cfg: Dict, dotted: str, default=None):
+    cur: Any = cfg
+    for key in dotted.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    return cur
+
+
+def _default_artifact_paths(cfg: Dict) -> tuple[Path, Path, Path]:
+    """
+    Standardize artifact directories with sensible defaults:
+      artifacts/maskedautoflow/checkpoints
+      artifacts/maskedautoflow/synthetic
+      artifacts/maskedautoflow/summaries
+    """
+    artifacts_root = Path(_cfg_get(cfg, "paths.artifacts", "artifacts"))
+    arts = cfg.get("ARTIFACTS", {})
+    ckpt = Path(arts.get("maskedautoflow_checkpoints", artifacts_root / "maskedautoflow" / "checkpoints"))
+    synth = Path(arts.get("maskedautoflow_synthetic", artifacts_root / "maskedautoflow" / "synthetic"))
+    sums = Path(arts.get("maskedautoflow_summaries", artifacts_root / "maskedautoflow" / "summaries"))
+    return ckpt, synth, sums
 
 
 # ---------------------------------------------------------------------
@@ -104,6 +139,7 @@ def build_datasets(
         Xva = np.clip(Xva + rng.uniform(0.0, cfg.DEQUANT_EPS, size=Xva.shape).astype("float32"), 1e-6, 1.0 - 1e-6)
 
     # Flatten to (N, D)
+    # (flatten_images signature in this repo supports assume_01 + clip)
     Xtr = flatten_images(Xtr, (H, W, C), assume_01=True, clip=True)
     Xva = flatten_images(Xva, (H, W, C), assume_01=True, clip=True)
 
@@ -147,7 +183,7 @@ def train_maf_model(
     cfg: TrainConfig,
     ckpt_dir: Path,
     writer: Optional[tf.summary.SummaryWriter] = None,
-    log_cb: Optional[callable] = None,
+    log_cb: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     """
     Train a MAF using negative log-likelihood with early stopping.
@@ -242,3 +278,105 @@ def train_maf_model(
         "best_val": best_val,
         "epochs_run": epochs_run,
     }
+
+
+# ---------------------------------------------------------------------
+# Unified CLI adapter
+# ---------------------------------------------------------------------
+def _load_split(cfg: Dict, img_shape: Tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Returns (x_train, x_val) shaped (N,H,W,C) in [0,1].
+    """
+    data_dir = Path(_cfg_get(cfg, "DATA_DIR", _cfg_get(cfg, "data.root", "data")))
+    val_frac = float(cfg.get("VAL_FRACTION", 0.5))
+
+    if load_dataset_npy is not None:
+        x_train, _ytr, _x_val, _yva, _x_test, _yte = load_dataset_npy(
+            data_dir, img_shape, int(_cfg_get(cfg, "NUM_CLASSES", _cfg_get(cfg, "num_classes", 1))), val_fraction=val_frac
+        )
+        return x_train, _x_val
+
+    # Fallback: expect 4 files under data_dir
+    x_tr = np.load(data_dir / "train_data.npy").astype("float32")
+    x_te = np.load(data_dir / "test_data.npy").astype("float32")
+
+    # Normalize & reshape
+    if x_tr.max() > 1.5:
+        x_tr = x_tr / 255.0
+        x_te = x_te / 255.0
+    H, W, C = img_shape
+    x_tr = x_tr.reshape((-1, H, W, C))
+    x_te = x_te.reshape((-1, H, W, C))
+
+    # Split test -> (val, test) just to obtain a val set
+    n_val = int(len(x_te) * val_frac)
+    x_val = x_te[:n_val]
+    return x_tr, x_val
+
+
+def train(cfg: Dict) -> Dict[str, Any]:
+    """
+    Adapter used by the GenCyberSynth unified CLI.
+
+    Behavior:
+      - Resolves config knobs (supports both NEW and LEGACY keys).
+      - Loads dataset (x_train, x_val) for unconditional density modeling.
+      - Builds tf.data datasets and the MAF model.
+      - Trains with early stopping and saves Keras 3-style weights:
+          artifacts/maskedautoflow/checkpoints/MAF_best.weights.h5
+          artifacts/maskedautoflow/checkpoints/MAF_last.weights.h5
+      - Writes TensorBoard logs under artifacts/maskedautoflow/summaries/tb/
+    """
+    # ---- Resolve shapes and hyperparams from cfg ----
+    H, W, C = tuple(_cfg_get(cfg, "IMG_SHAPE", _cfg_get(cfg, "img.shape", (40, 40, 1))))
+    bs = int(_cfg_get(cfg, "BATCH_SIZE", 256))
+    epochs = int(_cfg_get(cfg, "EPOCHS", 50))
+    lr = float(_cfg_get(cfg, "LR", 2e-4))
+    patience = int(_cfg_get(cfg, "PATIENCE", 10))
+    clip = float(_cfg_get(cfg, "CLIP_GRAD", 1.0))
+    seed = int(_cfg_get(cfg, "SEED", 42))
+    num_flows = int(_cfg_get(cfg, "NUM_FLOWS", 5))
+    hidden = tuple(int(h) for h in _cfg_get(cfg, "HIDDEN_DIMS", (128, 128)))
+    deq = bool(_cfg_get(cfg, "DEQUANT_NOISE", True))
+    deq_eps = float(_cfg_get(cfg, "DEQUANT_EPS", 1.0 / 256.0))
+
+    # ---- Artifacts ----
+    ckpt_dir, _synth_dir, sums_dir = _default_artifact_paths(cfg)
+    (ckpt_dir).mkdir(parents=True, exist_ok=True)
+    (sums_dir).mkdir(parents=True, exist_ok=True)
+    tb_dir = sums_dir / "tb"
+    tb_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- Compose TrainConfig ----
+    tcfg = TrainConfig(
+        IMG_SHAPE=(H, W, C),
+        BATCH_SIZE=bs,
+        EPOCHS=epochs,
+        LR=lr,
+        PATIENCE=patience,
+        CLIP_GRAD=clip,
+        SEED=seed,
+        NUM_FLOWS=num_flows,
+        HIDDEN_DIMS=hidden,
+        DEQUANT_NOISE=deq,
+        DEQUANT_EPS=deq_eps,
+    )
+
+    # ---- Data ----
+    x_train, x_val = _load_split(cfg, (H, W, C))
+    train_ds, val_ds = build_datasets(x_train, x_val, tcfg, shuffle=True)
+
+    # ---- Model ----
+    model = build_model(tcfg)
+
+    # ---- Train ----
+    writer = tf.summary.create_file_writer(str(tb_dir))
+    summary = train_maf_model(
+        model, train_ds, val_ds, cfg=tcfg, ckpt_dir=ckpt_dir, writer=writer
+    )
+
+    print(
+        f"[maf] training complete | best_val={summary['best_val']:.4f} | "
+        f"epochs={summary['epochs_run']} | ckpts={ckpt_dir}"
+    )
+    return summary
